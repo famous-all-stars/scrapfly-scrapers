@@ -23,10 +23,35 @@ BASE_CONFIG = {
     # Threads.net might require Anti Scraping Protection bypass feature.
     # for more: https://scrapfly.io/docs/scrape-api/anti-scraping-protection
     "unblocker": True,
-    "country": "US",  # set country here NOTE: Threads is not available in Europe yet
+    # set country here NOTE: Threads is not available in Europe yet
+    # when logged in, use the account's usual country to avoid login security checks
+    "country": os.environ.get("THREADS_COUNTRY", "US"),
 }
+# $THREADS_PROXY_POOL=residential sends every request through residential IPs (25 credits each instead of 1)
+_PROXY_POOLS = {"residential": "public_residential_pool", "datacenter": "public_datacenter_pool"}
+_proxy_pool = os.environ.get("THREADS_PROXY_POOL", "").strip()
+if _proxy_pool:
+    BASE_CONFIG["proxy_pool"] = _PROXY_POOLS.get(_proxy_pool, _proxy_pool)
 THREADS_APP_ID = "238260118697367"  # ssr_qpl_app_id embedded in every page
-MAX_REPLY_PAGES = 3  # extra reply screens to fetch, each is another API call
+MAX_REPLY_PAGES = int(os.environ.get("MAX_REPLY_PAGES", "500"))  # extra reply screens to fetch, each is another API call
+
+
+def _login_cookies() -> Dict[str, str]:
+    """
+    Optional logged-in mode: logged-out visitors only get the first few reply screens.
+    Set $THREADS_COOKIES to the Cookie header of a logged-in threads.com browser tab, e.g.
+    "sessionid=...; csrftoken=...; ds_user_id=...; ig_did=..."
+    """
+    raw = os.environ.get("THREADS_COOKIES", "").strip()
+    cookies = {}
+    for part in raw.split(";"):
+        name, sep, value = part.strip().partition("=")
+        if sep and name:
+            cookies[name] = value
+    return cookies
+
+
+THREADS_COOKIES = _login_cookies()
 
 
 def parse_thread(data: Dict) -> Dict:
@@ -123,17 +148,28 @@ def _thread_data(result, code: str) -> Tuple[Optional[Dict], List[Dict], Dict, O
     return root, reply_posts, page_info, query
 
 
+def _login_tokens(html: str) -> Dict[str, str]:
+    """Viewer id and fb_dtsg token a logged-in page embeds; empty when the page was served logged out"""
+    actor = re.search(r'"actorID":"(\d+)"', html)
+    dtsg = re.search(r'\["DTSGInitialData",\[\],\{"token":"([^"]+)"', html)
+    if not (actor and actor.group(1) != "0" and dtsg):
+        return {}
+    return {"av": actor.group(1), "fb_dtsg": dtsg.group(1)}
+
+
 async def _scrape_more_replies(
-    session: str, referer: str, lsd: str, query: Dict, page_info: Dict, seen_codes: set
+    session: str, referer: str, lsd: str, query: Dict, page_info: Dict, seen_codes: set,
+    login: Optional[Dict[str, str]] = None,
 ) -> List[Dict]:
     """Follow direct_replies.page_info.end_cursor with the same query the page used"""
     posts: List[Dict] = []
     variables = dict(query["variables"])
     pages = 1
     while page_info.get("has_next_page") and page_info.get("end_cursor") and pages < MAX_REPLY_PAGES:
-        variables["after"] = page_info["end_cursor"]
+        cursor = page_info["end_cursor"]
+        variables["after"] = cursor
         variables["first"] = 10
-        body = urlencode({
+        form = {
             "lsd": lsd,
             "doc_id": str(query["queryID"]),
             "variables": json.dumps(variables, separators=(",", ":")),
@@ -143,19 +179,25 @@ async def _scrape_more_replies(
             "av": "0",
             "__user": "0",
             "__a": "1",
-        })
+        }
+        headers = {
+            "content-type": "application/x-www-form-urlencoded",
+            "x-ig-app-id": THREADS_APP_ID,
+            "x-fb-lsd": lsd,
+            "x-fb-friendly-name": "BarcelonaPostPageDownwardQuery",
+            "origin": "https://www.threads.com",
+            "referer": referer,
+        }
+        if login:
+            form.update(login)  # av = viewer id, fb_dtsg = logged-in request token
+            if THREADS_COOKIES.get("csrftoken"):
+                headers["x-csrftoken"] = THREADS_COOKIES["csrftoken"]
         result = await SCRAPFLY.async_scrape(ScrapeConfig(
             "https://www.threads.com/api/graphql",
             method="POST",
-            body=body,
-            headers={
-                "content-type": "application/x-www-form-urlencoded",
-                "x-ig-app-id": THREADS_APP_ID,
-                "x-fb-lsd": lsd,
-                "x-fb-friendly-name": "BarcelonaPostPageDownwardQuery",
-                "origin": "https://www.threads.com",
-                "referer": referer,
-            },
+            body=urlencode(form),
+            headers=headers,
+            cookies=THREADS_COOKIES or None,
             session=session,
             **BASE_CONFIG,
         ))
@@ -170,12 +212,19 @@ async def _scrape_more_replies(
         media = (data.get("data") or {}).get("media") or {}
         new_posts, page_info = _reply_posts(media.get("text_post_app_info") or {})
         fresh = [post for post in new_posts if post.get("code") not in seen_codes]
-        if not fresh:
-            break
         for post in fresh:
             seen_codes.add(post["code"])
         posts.extend(fresh)
         pages += 1
+        # a screen of only already-seen replies is fine; stop when the screen is empty or the cursor stalls
+        if not new_posts or page_info.get("end_cursor") == cursor:
+            log.info("reply pagination ended after {} pages: empty screen or same cursor", pages)
+            break
+    else:
+        log.info(
+            "reply pagination ended after {} pages: has_next_page={}, page limit {}",
+            pages, page_info.get("has_next_page"), MAX_REPLY_PAGES,
+        )
     return posts
 
 
@@ -191,7 +240,7 @@ async def scrape_thread(url: str) -> Dict:
     session = f"threads-post-{code}"  # reused by reply pagination calls below
     for _ in range(3):
         result = await SCRAPFLY.async_scrape(
-            ScrapeConfig(url, session=session, **BASE_CONFIG)
+            ScrapeConfig(url, session=session, cookies=THREADS_COOKIES or None, **BASE_CONFIG)
         )
         # threads sends some visitors to its login page, now /login/ (earlier /accounts/login/)
         if '/login' not in result.context['url']:
@@ -209,11 +258,21 @@ async def scrape_thread(url: str) -> Dict:
 
     seen_codes = {root.get("code")} | {post.get("code") for post in reply_posts}
     lsd_match = re.search(r'\["LSD",\[\],\{"token":"([^"]+)"\}', result.content)
+    login = _login_tokens(result.content) if THREADS_COOKIES else {}
+    if THREADS_COOKIES:
+        if login:
+            log.info("logged in as viewer {}", login["av"])
+        else:
+            log.warning("THREADS_COOKIES is set but the page was served logged out - cookies expired?")
+    log.info(
+        "first reply screen: {} replies, has_next_page={}, query={}, lsd={}",
+        len(reply_posts), page_info.get("has_next_page"), bool(query), bool(lsd_match),
+    )
     if query and lsd_match and page_info.get("has_next_page"):
         lsd = lsd_match.group(1)
         referer = result.context.get("url") or url
         reply_posts.extend(
-            await _scrape_more_replies(session, referer, lsd, query, page_info, seen_codes)
+            await _scrape_more_replies(session, referer, lsd, query, page_info, seen_codes, login)
         )
 
     threads = [parse_thread({"post": root})]
